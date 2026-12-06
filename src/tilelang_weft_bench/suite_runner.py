@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
 import ctypes
 import hashlib
 import json
@@ -147,8 +148,12 @@ def _geomean(values: list[float]) -> float | None:
     return math.exp(sum(math.log(v) for v in positive) / len(positive))
 
 
-def _load_control_medians(control_path: str | Path | None) -> dict[str, float]:
-    """Load optional control/baseline median_ms map from a summary, results.json, or directory."""
+def _load_control_medians(
+    control_path: str | Path | None,
+    *,
+    expected_threads: int | None = None,
+) -> dict[str, float]:
+    """Load optional control/baseline median_ms map, enforcing strict thread-count parity."""
     if not control_path:
         return {}
     p = Path(control_path).expanduser().resolve()
@@ -161,6 +166,13 @@ def _load_control_medians(control_path: str | Path | None) -> dict[str, float]:
         raise FileNotFoundError(f"Control baseline file not found: {p}")
 
     doc = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(doc, Mapping) and expected_threads is not None and "threads" in doc:
+        ctrl_threads = int(doc["threads"])
+        if ctrl_threads != int(expected_threads):
+            raise ValueError(
+                f"Refusing cross-thread control comparison: candidate threads={expected_threads} "
+                f"vs control threads={ctrl_threads} in {p}"
+            )
     medians: dict[str, float] = {}
     items: list[Any] = []
     if isinstance(doc, list):
@@ -178,11 +190,65 @@ def _load_control_medians(control_path: str | Path | None) -> dict[str, float]:
     for entry in items:
         if not isinstance(entry, Mapping):
             continue
+        if expected_threads is not None:
+            row_thr = (
+                entry.get("details", {})
+                .get("execution", {})
+                .get("threads")
+            )
+            if row_thr is not None and int(row_thr) != int(expected_threads):
+                raise ValueError(
+                    f"Refusing cross-thread control row {entry.get('case')!r}: "
+                    f"candidate threads={expected_threads} vs control row threads={row_thr}"
+                )
         c_name = entry.get("case")
         med = entry.get("tilelang_ms", entry.get("median_ms"))
         if isinstance(c_name, str) and isinstance(med, (int, float)) and med > 0:
             medians[c_name] = float(med)
     return medians
+
+
+def load_legacy_v1_1t_baseline(
+    target_name: str,
+    threads: int,
+    *,
+    csv_path: Path | None = None,
+) -> dict[str, dict[str, float | None]]:
+    """Load strict 1T-only legacy v1 (`0.1.15+weft.2`) records from `docs/assets/operators.csv`.
+
+    Returns `{}` whenever `threads != 1` so multi-core runs NEVER compare against 1T v1 data.
+    """
+    if int(threads) != 1:
+        return {}
+    canonical = normalize_target_name(target_name)
+    if canonical not in ("sg2044", "k1", "k3-a100", "x86-1t"):
+        return {}
+    if csv_path is None:
+        repo_csv = Path(__file__).resolve().parents[2] / "docs" / "assets" / "operators.csv"
+        pkg_csv = Path(__file__).resolve().parent / "catalogs" / "operators_v1_1t.csv"
+        csv_path = repo_csv if repo_csv.is_file() else pkg_csv
+    if not csv_path.is_file():
+        return {}
+
+    out: dict[str, dict[str, float | None]] = {}
+    with csv_path.open("r", encoding="utf-8-sig") as fh:
+        for row in csv.DictReader(fh):
+            if row.get("target") != canonical or row.get("status") != "ok":
+                continue
+            if str(row.get("num_cpu_threads", "1")).strip() != "1":
+                continue
+            case_name = str(row.get("case", "")).strip()
+            raw_us = row.get("native_us", "")
+            if not case_name or not raw_us:
+                continue
+            v1_ms = float(raw_us) / 1000.0
+            ref_sp_raw = str(row.get("reference_speedup", "")).strip()
+            v1_ref_sp = float(ref_sp_raw) if ref_sp_raw else None
+            out[case_name] = {
+                "v1_1t_ms": v1_ms,
+                "v1_1t_reference_speedup": v1_ref_sp,
+            }
+    return out
 
 
 def run_ggml_reference_case(
@@ -246,13 +312,16 @@ def run_ggml_reference_case(
     dummy_target = Target(profile.name, settings, {})
     inc_flags, lib_flags = ggml_flags(dummy_target)
 
+    wb_threads = max(1, int(profile.threads))
+    wb_thread_define = f"-DWB_THREADS={wb_threads}"
     cache_key = {
-        "schema": "wb-ggml-ref-worker-v1",
+        "schema": "wb-ggml-ref-worker-v2",
         "case": case.name,
         "shape": dict(case.shape),
         "seed": seed,
-        "threads": profile.threads,
-        "defines": list(workload.defines),
+        "threads": wb_threads,
+        "wb_threads": wb_threads,
+        "defines": [wb_thread_define, *workload.defines],
         "cxx": cxx_cmd,
         "inc_flags": inc_flags,
         "lib_flags": lib_flags,
@@ -297,6 +366,7 @@ def run_ggml_reference_case(
             *arch_flags,
             "-std=c++17",
             "-Drestrict=__restrict__",
+            wb_thread_define,
             *workload.defines,
             *inc_flags,
             f"-I{NATIVE}",
@@ -357,6 +427,11 @@ def run_ggml_reference_case(
         for line in completed.stdout.splitlines()
         if line.startswith("WB_RESULT ")
     ]
+    wb_details = [
+        json.loads(line.removeprefix("WB_DETAILS "))
+        for line in completed.stdout.splitlines()
+        if line.startswith("WB_DETAILS ")
+    ]
     if completed.returncode != 0 or not wb_lines:
         err_text = (completed.stderr or completed.stdout)[-2000:]
         if "unhandled" in err_text.lower() or "unavailable" in err_text.lower():
@@ -373,11 +448,15 @@ def run_ggml_reference_case(
     samples_ms = [float(x) for x in rec.get("samples_ms", [])]
     if not samples_ms:
         return {"status": "invalid_samples"}
-    return {
+    out_info: dict[str, Any] = {
         "status": "ok",
+        "threads": wb_threads,
         "median_ms": float(statistics.median(samples_ms)),
         "samples_ms": samples_ms,
     }
+    if wb_details:
+        out_info["details"] = wb_details[0]
+    return out_info
 
 
 def run_suite_command(
@@ -417,7 +496,10 @@ def run_suite_command(
         ggml_libs=args.ggml_libs,
         ggml_compile_commands=args.ggml_compile_commands,
     )
-    control_medians = _load_control_medians(args.control_results)
+    control_medians = _load_control_medians(
+        args.control_results, expected_threads=profile.threads
+    )
+    v1_1t_records = load_legacy_v1_1t_baseline(canonical_target, profile.threads)
 
     cases_ckpt_dir = output_dir / "cases"
     cases_ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -455,7 +537,14 @@ def run_suite_command(
                 and (
                     cached_doc.get("status") == "skipped"
                     or not explicit_ggml_requested
-                    or cached_doc.get("ggml_status") is not None
+                    or (
+                        cached_doc.get("ggml_status") is not None
+                        and (
+                            profile.threads == 1
+                            or cached_doc.get("ggml_status") != "ok"
+                            or cached_doc.get("summary", {}).get("ggml_threads") == profile.threads
+                        )
+                    )
                 )
                 and (not save_rep or (rep_art_dir is not None and (rep_art_dir / "explain.json").is_file()))
             ):
@@ -675,18 +764,54 @@ def run_suite_command(
             else None
         )
 
+        v1_rec = v1_1t_records.get(case_name)
+        v1_1t_ms = float(v1_rec["v1_1t_ms"]) if (v1_rec and v1_rec.get("v1_1t_ms")) else None
+        v1_1t_ref_sp = (
+            float(v1_rec["v1_1t_reference_speedup"])
+            if (v1_rec and v1_rec.get("v1_1t_reference_speedup"))
+            else None
+        )
+        # Direct 1T-vs-1T latency speedup is valid only on matched RISC-V boards (not cross-SKU x86).
+        speedup_vs_v1_1t = (
+            (v1_1t_ms / float(res.median_ms))
+            if (
+                passed
+                and profile.threads == 1
+                and canonical_target in ("sg2044", "k1", "k3-a100")
+                and v1_1t_ms is not None
+                and res.median_ms
+            )
+            else None
+        )
+        ggml_norm_vs_v1_1t = (
+            (float(speedup_vs_ggml) / v1_1t_ref_sp)
+            if (
+                passed
+                and profile.threads == 1
+                and speedup_vs_ggml is not None
+                and v1_1t_ref_sp is not None
+                and v1_1t_ref_sp > 0.0
+            )
+            else None
+        )
+
         summary_row: dict[str, Any] = {
             "case": case_name,
             "shape": dict(case_obj.shape),
             "dtype": case_obj.dtype,
+            "threads": profile.threads,
             "status": suite_status,
             "result_status": res.status,
             "correctness": res.correctness,
             "tilelang_ms": res.median_ms,
             "tilelang_samples_ms": list(res.samples_ms),
             "ggml_status": ggml_info.get("status"),
+            "ggml_threads": ggml_info.get("threads"),
             "ggml_ms": ggml_info.get("median_ms"),
             "speedup_vs_ggml": speedup_vs_ggml,
+            "v1_1t_ms": v1_1t_ms if canonical_target in ("sg2044", "k1", "k3-a100") else None,
+            "speedup_vs_v1_1t": speedup_vs_v1_1t,
+            "ggml_norm_vs_v1_1t": ggml_norm_vs_v1_1t,
             "control_ms": control_ms,
             "speedup_vs_control": speedup_vs_control,
             "decisions": res.details.get("decisions", []),
@@ -731,8 +856,17 @@ def run_suite_command(
                 if speedup_vs_control is not None
                 else ""
             )
+            v1_msg = (
+                f" vs_v1_1t={speedup_vs_v1_1t:.3f}x"
+                if speedup_vs_v1_1t is not None
+                else (
+                    f" vs_v1_1t_norm={ggml_norm_vs_v1_1t:.3f}x"
+                    if ggml_norm_vs_v1_1t is not None
+                    else ""
+                )
+            )
             print(
-                f"[PASS {idx}/{total}] {case_name}: tilelang_ms={res.median_ms:.4f}{ggml_msg}{ctrl_msg}",
+                f"[PASS {idx}/{total}] {case_name}: tilelang_ms={res.median_ms:.4f}{ggml_msg}{v1_msg}{ctrl_msg}",
                 flush=True,
             )
 
@@ -746,6 +880,16 @@ def run_suite_command(
         float(r["speedup_vs_control"])
         for r in case_summaries
         if isinstance(r.get("speedup_vs_control"), (int, float))
+    ]
+    v1_1t_speedups = [
+        float(r["speedup_vs_v1_1t"])
+        for r in case_summaries
+        if isinstance(r.get("speedup_vs_v1_1t"), (int, float))
+    ]
+    v1_1t_norm_speedups = [
+        float(r["ggml_norm_vs_v1_1t"])
+        for r in case_summaries
+        if isinstance(r.get("ggml_norm_vs_v1_1t"), (int, float))
     ]
     passed_count = sum(1 for r in case_summaries if r["status"] == "passed")
     skipped_count = sum(1 for r in case_summaries if r["status"] == "skipped")
@@ -772,6 +916,13 @@ def run_suite_command(
         "pass_rate": (passed_count / executable_count) if executable_count else 1.0,
         "ggml_compared_cases": len(ggml_speedups),
         "geomean_speedup_vs_ggml": _geomean(ggml_speedups),
+        "median_speedup_vs_ggml": statistics.median(ggml_speedups) if ggml_speedups else None,
+        "v1_1t_compared_cases": len(v1_1t_speedups),
+        "geomean_speedup_vs_v1_1t": _geomean(v1_1t_speedups),
+        "median_speedup_vs_v1_1t": statistics.median(v1_1t_speedups) if v1_1t_speedups else None,
+        "faster_than_v1_1t_cases": sum(1 for s in v1_1t_speedups if s >= 1.0),
+        "v1_1t_ggml_norm_compared_cases": len(v1_1t_norm_speedups),
+        "geomean_ggml_norm_vs_v1_1t": _geomean(v1_1t_norm_speedups),
         "control_compared_cases": len(ctrl_speedups),
         "geomean_speedup_vs_control": _geomean(ctrl_speedups),
         "elapsed_seconds": round(elapsed_s, 3),

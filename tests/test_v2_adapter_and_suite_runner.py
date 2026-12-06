@@ -894,3 +894,68 @@ def test_all_split_cases_across_all_targets_validate_weft_call_bindings() -> Non
             weft_call("cimeas", case, wl, wc_abi, aliases, packed_inputs=packed_bases)
     finally:
         base_comp.close()
+
+
+def test_ggml_wb_threads_define_and_strict_same_thread_v1_ruler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `-DWB_THREADS=<threads>` is compiled into `ggml_worker` and cross-thread baselines are rejected."""
+    from tilelang_weft_bench import suite_runner as sr
+
+    # 1. Verify legacy v1 1T loader returns records for 1T and `{}` for >1T
+    v1_sg_1t = sr.load_legacy_v1_1t_baseline("sg2044", threads=1)
+    assert len(v1_sg_1t) == 133
+    assert v1_sg_1t["q4_k_dot"]["v1_1t_ms"] == pytest.approx(0.612 / 1000.0, rel=1e-2)
+    assert sr.load_legacy_v1_1t_baseline("sg2044-8t", threads=8) == {}
+    assert sr.load_legacy_v1_1t_baseline("k1-4t", threads=4) == {}
+
+    # 2. Verify cross-thread `--control-results` raises ValueError immediately
+    bad_ctrl = tmp_path / "ctrl_1t.json"
+    bad_ctrl.write_text(
+        json.dumps({"threads": 1, "cases": [{"case": "gemm_f32", "tilelang_ms": 1.0}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Refusing cross-thread control comparison"):
+        sr._load_control_medians(bad_ctrl, expected_threads=8)
+
+    # 3. Verify `run_ggml_reference_case` passes `-DWB_THREADS=8` to C++ compiler on 8T profile
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(list(cmd))
+        if "-o" in cmd:
+            out_bin = Path(cmd[cmd.index("-o") + 1])
+            out_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            out_bin.chmod(0o755)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            'WB_DETAILS {"implementation":"ggml","threads":8}\n'
+            'WB_RESULT {"implementation":"ggml","status":"ok","samples_ms":[12.5,12.4,12.6]}\n',
+            "",
+        )
+
+    monkeypatch.setattr(sr.subprocess, "run", fake_run)
+    monkeypatch.setattr(sr, "ggml_flags", lambda _t: (["-I/fake/ggml"], ["-L/fake/ggml"]))
+    monkeypatch.setattr(sr, "bind_homogeneous_cpus", lambda _p, _c=None: [0, 1, 2, 3, 4, 5, 6, 7])
+
+    prof_8t = get_target_profile("sg2044-8t")
+    case = get_operator("q4_k_projection_prefill", {"M": 128, "N": 4096, "K": 4096})
+    info = sr.run_ggml_reference_case(
+        case,
+        profile=prof_8t,
+        pinned_cpus=list(range(8)),
+        ggml_settings={"ggml": {"source": "/fake/ggml", "libraries": "/fake/ggml"}},
+        warmup=1,
+        samples=3,
+        batch_ms=5.0,
+        cache_root=tmp_path / "ggml_cache",
+    )
+    assert info["status"] == "ok"
+    assert info["threads"] == 8
+    assert info["median_ms"] == pytest.approx(12.5)
+    assert any("-DWB_THREADS=8" in cmd for cmd in captured_cmds), (
+        f"Expected -DWB_THREADS=8 in compiler build_cmd, got {captured_cmds}"
+    )
+
