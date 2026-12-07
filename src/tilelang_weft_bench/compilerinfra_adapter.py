@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 from dataclasses import asdict, replace
 import ctypes
 import hashlib
@@ -1365,7 +1366,23 @@ def _compile_cimeas_callable(
             shutil.copy2(native_art.library, art_dir / "kernel.so")
             native_art.write_metadata(art_dir)
             lib = ctypes.CDLL(str(art_dir / "kernel.so"), mode=os.RTLD_LOCAL)
-            single_abi = metadata_dict["single_instance_abi"]
+            single_abi = copy.deepcopy(metadata_dict["single_instance_abi"])
+            pub_abi_entries = payload_doc.get("abi") or ((payload_doc.get("domain") or {}).get("public_abi") or ())
+            pub_by_name = {
+                str(entry["name"]): entry
+                for entry in pub_abi_entries
+                if isinstance(entry, Mapping) and "name" in entry
+            }
+            for arg in single_abi.get("arguments", ()):
+                aname = str(arg.get("name", ""))
+                pub_ent = pub_by_name.get(aname)
+                if arg.get("kind") in ("pointer", "view") and pub_ent:
+                    if isinstance(pub_ent.get("shape"), (list, tuple)):
+                        arg.setdefault("tensor_shape", list(pub_ent["shape"]))
+                    if pub_ent.get("dtype"):
+                        arg.setdefault("tensor_dtype", str(pub_ent["dtype"]))
+                    if arg.get("kind") == "pointer" and isinstance(pub_ent.get("logical_view"), Mapping):
+                        arg.setdefault("logical_view", dict(pub_ent["logical_view"]))
             entry_fn, entry_batch_fn = _bind_typed_ctypes_entry_with_batch(
                 lib, single_abi, build_dir=build_dir, profile=profile
             )
