@@ -726,6 +726,12 @@ def test_all_split_cases_across_all_targets_validate_weft_call_bindings() -> Non
                 "strided": bool(item.get("strided", False)),
                 "access": dir_map.get(str(item.get("direction", "In")), "read"),
             }
+            if kind in ("view", "pointer") and isinstance(item.get("shape"), list):
+                arg_entry["tensor_shape"] = list(item["shape"])
+            if kind in ("view", "pointer") and item.get("dtype"):
+                arg_entry["tensor_dtype"] = str(item["dtype"])
+            if kind == "pointer" and isinstance(item.get("logical_view"), dict):
+                arg_entry["logical_view"] = dict(item["logical_view"])
             if encoding in layout_meta:
                 rec_el, st_bytes, il_rows = layout_meta[encoding]
                 arg_entry["record_elements"] = rec_el
