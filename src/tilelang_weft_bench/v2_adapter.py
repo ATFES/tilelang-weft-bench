@@ -314,7 +314,7 @@ def export_cimeas_diagnostics(
                 rt_target = comp.runtime("weft", "binding.target").Target()
                 t_key = rt_target.profile(max(1, int(threads)))
                 art = rt_target.materialize(pkg, t_key)
-                with unpinned_compiler_subprocesses(profile, profile.cpus):
+                with unpinned_compiler_subprocesses(profile):
                     art._ensure_built()
                 target_source = art.target_source
                 physical_ir = art.physical_ir

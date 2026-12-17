@@ -534,12 +534,21 @@ def unpinned_build_affinity(
                 active_build_cpus = previous_cpus
         yield active_build_cpus
     finally:
+        eff_restore = restore_cpus
+        if (
+            eff_restore is None
+            and not os.environ.get("TILELANG_BENCH_CPUS", "").strip()
+            and spec is not None
+            and len(previous_cpus) == len(spec.cpus)
+            and set(previous_cpus).issubset(set(spec.allowed_cpus))
+        ):
+            eff_restore = previous_cpus
         if restore_profile is not None and setaffinity_fn is None:
-            bind_homogeneous_cpus(restore_profile, restore_cpus)
+            bind_homogeneous_cpus(restore_profile, eff_restore)
         else:
             fallback_restore = (
-                restore_cpus
-                if restore_cpus is not None
+                eff_restore
+                if eff_restore is not None
                 else (spec.cpus if spec is not None else previous_cpus)
             )
             set_aff(0, set(fallback_restore))
@@ -1272,7 +1281,7 @@ def _compile_cimeas_callable(
                 family, structures, row_ids, default_winner = _extract_decisions_and_rows(
                     header, None, requested_family
                 )
-                with unpinned_compiler_subprocesses(profile, profile.cpus):
+                with unpinned_compiler_subprocesses(profile):
                     loaded = loader(
                         header=header,
                         payload=payload,
