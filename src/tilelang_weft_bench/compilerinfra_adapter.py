@@ -398,6 +398,25 @@ def validate_safe_output_path(
     return resolved_out
 
 
+def _parse_cpu_spec(raw: str) -> list[int]:
+    """Parse Linux CPU list/range syntax (e.g. '48', '48-63', '0-3,8-15') into sorted core IDs."""
+    cpus: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if hi >= lo >= 0:
+                cpus.update(range(lo, hi + 1))
+        else:
+            val = int(token)
+            if val >= 0:
+                cpus.add(val)
+    return sorted(cpus)
+
+
 def bind_homogeneous_cpus(
     profile: TargetProfile | str,
     cpus: list[int] | tuple[int, ...] | None = None,
@@ -408,7 +427,15 @@ def bind_homogeneous_cpus(
 ) -> list[int]:
     """Validate homogeneous core IDs, register /proc/set_ai_thread on k3-a100, and pin affinity."""
     spec = get_target_profile(profile) if isinstance(profile, str) else profile
-    selected = list(spec.cpus if cpus is None else cpus)
+    if cpus is None:
+        env_cpus_raw = os.environ.get("TILELANG_BENCH_CPUS", "").strip()
+        if env_cpus_raw:
+            env_cpus = _parse_cpu_spec(env_cpus_raw)
+            selected = env_cpus if len(env_cpus) == len(spec.cpus) else list(spec.cpus)
+        else:
+            selected = list(spec.cpus)
+    else:
+        selected = list(cpus)
     if not selected or any(type(c) is not int or c < 0 for c in selected):
         raise ValueError(f"CPU affinity requires non-negative integer core IDs, got {cpus!r}")
     if len(set(selected)) != len(selected):
@@ -444,23 +471,9 @@ def parse_online_cpus(online_path: Path = Path("/sys/devices/system/cpu/online")
         raw = Path(online_path).read_text(encoding="utf-8").strip()
     except OSError:
         raw = ""
-    cpus: set[int] = set()
-    if raw:
-        for part in raw.split(","):
-            token = part.strip()
-            if not token:
-                continue
-            if "-" in token:
-                lo_s, hi_s = token.split("-", 1)
-                lo, hi = int(lo_s), int(hi_s)
-                if hi >= lo >= 0:
-                    cpus.update(range(lo, hi + 1))
-            else:
-                val = int(token)
-                if val >= 0:
-                    cpus.add(val)
+    cpus = _parse_cpu_spec(raw) if raw else []
     if cpus:
-        return sorted(cpus)
+        return cpus
     try:
         return sorted(os.sched_getaffinity(0))
     except OSError:
@@ -481,6 +494,12 @@ def unpinned_build_affinity(
     set_aff = setaffinity_fn or os.sched_setaffinity
     previous_cpus = sorted(get_aff(0))
     online_cpus = parse_online_cpus(online_path) or previous_cpus
+    build_cpus_raw = os.environ.get("TILELANG_BENCH_BUILD_CPUS", "").strip()
+    if build_cpus_raw:
+        requested_build = _parse_cpu_spec(build_cpus_raw)
+        if requested_build:
+            scoped = sorted(set(requested_build) & set(online_cpus))
+            online_cpus = scoped or requested_build
     spec = (
         get_target_profile(restore_profile)
         if isinstance(restore_profile, str)
