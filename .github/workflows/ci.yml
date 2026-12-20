@@ -7,20 +7,37 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.12'
       - uses: actions/checkout@v4
         with:
           repository: Tianchen-ai/triton-weft-bench
           ref: main
           path: .engine
-      - run: python -m pip install .engine . build
+      - uses: actions/checkout@v4
+        with:
+          repository: Tianchen-ai/compilerinfra
+          ref: main
+          path: .compilerinfra
+      - run: python -m pip install .compilerinfra/python .compilerinfra/bench .engine . build pytest
       - run: tilelang-weft-bench list --kind targets
       - name: Verify fixed suite membership and reference coverage
         run: |
           python - <<'PY'
           from tilelang_weft_bench.catalogs import target_names, target_catalog
           from weft_bench.operators import case_measurement
-          expected = {'sg2044': (133, 132), 'k1': (137, 136), 'k3-a100': (136, 135), 'x86-1t': (147, 140)}
+          expected = {
+              'sg2044': (133, 132),
+              'sg2044-8t': (133, 51),
+              'k1': (137, 136),
+              'k1-4t': (137, 51),
+              'k3-x100': (133, 132),
+              'k3-x100-8t': (133, 51),
+              'k3-a100': (136, 135),
+              'k3-a100-8t': (136, 51),
+              'v100': (134, 132),
+              'v100-8t': (134, 51),
+              'x86-1t': (147, 140),
+          }
           unique = set()
           for target in target_names():
               catalog = target_catalog(target)
@@ -39,4 +56,6 @@ jobs:
           assert k3['ime2_i4_affine_prefill']['measurement']['samples'] == 15
           assert target_catalog('x86-1t')['cases']['amx_q6_k_prefill_strided']['measurement']['warmup_ms'] == 200
           PY
+      - name: Run pure-Python unit tests
+        run: pytest -q tests -k "not live"
       - run: python -m build
